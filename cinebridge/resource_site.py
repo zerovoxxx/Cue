@@ -14,6 +14,7 @@ from bs4 import BeautifulSoup
 BASE = "https://www.xn--74qz10cqsltibh40akss.com"
 KINDS = {"mv": "电影", "tv": "电视剧", "ac": "动漫"}
 BAD_DATA = "资源站返回格式变化，已暂停本次检索"
+BROWSER_EXPIRED = "资源站提示浏览器验证已过期，已暂停自动检索。请在站点完成验证后复查。"
 LINK = re.compile(r"https?://pan\.baidu\.com/(?:s/[\w-]+|share/init)(?:\?[A-Za-z0-9&%_+=.-]+)?", re.ASCII)
 CODE = re.compile(r"(?:提取码|访问码|密码|口令)\s*[:：=]?\s*([a-zA-Z0-9]{4})(?![a-zA-Z0-9])")
 
@@ -54,29 +55,33 @@ def _field(cols, name, index):
 
 def parse_page(obj, page):
     meta, rows = obj.get("page"), obj.get("inlist")
-    if not isinstance(meta, dict):
-        raise SiteError(BAD_DATA)
+    if not isinstance(meta, dict) or not str(meta.get("pages")).isdecimal():
+        raise SiteError("资源站搜索响应缺少有效的分页信息")
     pages = int(meta["pages"])
-    if rows is None and pages == 0:
+    if pages == 0 and rows in (None, [], {}):
         return {"items": [], "page": page, "pages": 0}
-    if not isinstance(rows, dict) or int(meta["curr"]) != page or pages < page:
-        raise SiteError(BAD_DATA)
+    if not str(meta.get("curr")).isdecimal() or int(meta["curr"]) != page or pages < page:
+        raise SiteError("资源站返回的页码与请求不一致")
+    if not isinstance(rows, dict):
+        raise SiteError("资源站搜索响应缺少有效的作品列表")
     if not isinstance(rows.get("i"), list) or not rows["i"]:
-        raise SiteError(BAD_DATA)
+        raise SiteError("资源站作品列表缺少站内编号")
     n = len(rows["i"])
     if any(not isinstance(rows.get(k), list) or len(rows[k]) != n for k in ("d", "title")):
-        raise SiteError(BAD_DATA)
+        raise SiteError("资源站作品列表的分类、片名与编号数量不一致")
     works = {}
     for j in range(n):
         d, i = _field(rows, "d", j), _field(rows, "i", j)
-        if d not in KINDS or not re.fullmatch("[A-Za-z0-9_-]{1,64}", i):
-            raise SiteError(BAD_DATA)
+        if d not in KINDS:
+            raise SiteError("资源站返回了暂不支持的作品分类")
+        if not re.fullmatch("[A-Za-z0-9_-]{1,64}", i):
+            raise SiteError("资源站作品编号格式异常")
         fields = {
             k: safe_label(_field(rows, k, j))
             for k in ("title", "name", "ename", "info", "daoyan", "zhuyan", "bianju")
         }
         if not fields["title"]:
-            raise SiteError(BAD_DATA)
+            raise SiteError("资源站作品列表中有空片名")
         year = re.search(r"(?:19|20)\d\d", _field(rows, "year", j))
         total = re.search(r"(?<!\d)([1-9]\d{0,3})\s*[集话]", fields["info"])
         fields.update(
@@ -146,18 +151,49 @@ class ResourceSite:
             self.cache.clear()
             self.store.set_setting("site_paused", "")
 
-    def _get(self, path, params, parse):
+    def _pause(self, message):
+        self.cache.clear()
+        self.store.set_setting("site_paused", message)
+        raise SiteError(message)
+
+    def _catalog_json(self, res):
+        try:
+            obj = res.json()
+        except (ValueError, RecursionError):
+            raise SiteError("资源站接口未返回有效的 JSON，无法确认授权状态") from None
+        if not isinstance(obj, dict):
+            raise SiteError("资源站接口未返回预期的 JSON 对象")
+        # Never forward remote text to the UI, task history or diagnostics.
+        code = str(obj.get("code", ""))
+        notice = " ".join(obj[k][:256] for k in ("message", "msg", "error") if isinstance(obj.get(k), str))
+        if code == "429" or re.search(r"频率过高|过于频繁|访问频繁", notice):
+            self.store.set_setting("site_retry", str(time.time() + 900))
+            raise SiteError("资源站限制访问频率，已暂停检索")
+        if "浏览器" in notice and "验证" in notice and re.search(r"过期|失效", notice):
+            self._pause(BROWSER_EXPIRED)
+        if code == "403" or re.search(r"人机验证|安全验证|访问受限", notice):
+            self._pause("资源站要求验证或拒绝访问，已暂停检索")
+        if code == "401" or re.search(
+            r"(?:请先?|未|需要)登[录陆]|登[录陆](?:已?失效|已?过期|后访问)", notice
+        ):
+            self._pause("资源站未确认登录，已暂停检索")
+        return obj
+
+    def _get(self, path, params, parse, *, after_verification=False):
         with self.lock:
             config = self.connection()
             paused = self.store.get_setting("site_paused", "")
-            if paused:
+            # Only an explicit manual check can ask the site whether browser
+            # verification has succeeded. A failed check leaves searches paused.
+            recheck = after_verification and paused == BROWSER_EXPIRED and path == "/res/search"
+            if paused and not recheck:
                 raise SiteError(paused)
             if float(self.store.get_setting("site_retry", "0")) > time.time():
                 raise SiteError("资源站请求冷却中，请稍后再试")
             cache_key = (config["revision"], path, tuple(params.items()))
             now = time.monotonic()
             self.cache = {k: v for k, v in self.cache.items() if v[0] > now}
-            if cache_key in self.cache:
+            if not recheck and cache_key in self.cache:
                 return self.cache[cache_key][1]
             time.sleep(max(0, self.next_at - now))
             if self.connection()["revision"] != config["revision"]:
@@ -179,30 +215,15 @@ class ResourceSite:
                         delay = 900
                     self.store.set_setting("site_retry", str(time.time() + max(60, delay)))
                     raise SiteError("资源站限制访问频率，已暂停检索")
-                if (
-                    res.status_code in (401, 403)
-                    or res.is_redirect
-                    or (
-                        res.is_success
-                        and (
-                            not res.content.strip()
-                            or (path.startswith("/res/") and res.content.lstrip().startswith(b"<"))
-                        )
-                    )
-                ):
-                    msg = "资源站需要本人验证，请在浏览器处理并更新本站授权"
-                    self.store.set_setting("site_paused", msg)
-                    raise SiteError(msg)
+                if res.status_code in (401, 403) or res.is_redirect:
+                    self._pause("资源站未确认访问权限，已暂停检索")
                 res.raise_for_status()
+                if not res.content.strip():
+                    self._pause("资源站返回空内容，已暂停检索")
                 if path.startswith("/res/"):
-                    obj = res.json()
-                    if not isinstance(obj, dict):
-                        raise SiteError(BAD_DATA)
-                    if str(obj.get("code", "")) in ("401", "403"):
-                        msg = "资源站登录失效，请更新本站授权"
-                        self.store.set_setting("site_paused", msg)
-                        raise SiteError(msg)
-                    data = parse(obj)
+                    if res.content.lstrip().startswith(b"<"):
+                        self._pause("资源站接口返回了网页，已暂停检索，请在站内确认访问状态")
+                    data = parse(self._catalog_json(res))
                 else:
                     data = parse(res.text)
             except SiteError:
@@ -214,18 +235,21 @@ class ResourceSite:
                 raise SiteError(BAD_DATA) from None
             finally:
                 self.next_at = time.monotonic() + self.interval
+            if recheck:
+                self.store.set_setting("site_paused", "")
             if len(self.cache) >= 128:
                 self.cache.pop(next(iter(self.cache)))
             self.cache[cache_key] = time.monotonic() + 600, data
             return data
 
-    def search(self, query, page=1):
+    def search(self, query, page=1, *, after_verification=False):
         if not 1 <= len(query.strip()) <= 100 or not 1 <= page <= 10000:
             raise SiteError("请检查关键词和页码")
         return self._get(
             "/res/search",
             dict(q=query.strip(), type=0, ziyuan="", tj="", mode=1, page=page),
             lambda obj: parse_page(obj, page),
+            after_verification=after_verification,
         )
 
     def shares(self, work):

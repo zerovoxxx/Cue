@@ -54,6 +54,7 @@ from .core import (
 )
 from .engine import DEFAULT_PUBLIC_GATEWAY, DRIVE_KINDS, MAGNET_SOURCES, Engine
 from .p115 import P115Direct, qr_image, qr_poll, qr_start
+from .resource_site import BROWSER_EXPIRED
 
 
 class DemoModeBlocked(Exception):
@@ -1352,6 +1353,7 @@ def create_app(
         sources = [c for c in conns if c["kind"] in MAGNET_SOURCES and c["enabled"]]
         baidu = next((c for c in conns if c["kind"] == "baidu" and c["enabled"]),None)
         site = next((c for c in conns if c["kind"] == "resource_site" and c["enabled"]),None)
+        site_message = store.get_setting("site_paused", "")
         drive = _active_drive(conns)
         subs = store.subscriptions()
         mode = store.get_setting("mode", "")
@@ -1376,7 +1378,8 @@ def create_app(
             "has_115": bool(drive),
             "baidu": baidu,
             "site": site,
-            "site_message": store.get_setting("site_paused",""),
+            "site_message": site_message,
+            "site_can_recheck": site_message == BROWSER_EXPIRED,
             "has_source": has_source,
             "drive": drive,
             "sources": sources,

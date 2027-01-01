@@ -324,23 +324,61 @@ class BaiduLogin(Baidu):
         self.gid = str(uuid.uuid4()).upper()
         self.scanned = False
 
-    def _passport(self, path, callback, **args):
+    def _passport_body(self, path, callback, **args):
         now = str(int(time.time() * 1000))
         res = self.request(
             PASSPORT + path,
             dict(args, tpl="netdisk", apiver="v3", gid=self.gid, tt=now, callback=callback),
             timeout=35,
         )
-        raw = res.text.strip()
-        if raw.startswith(callback + "("):
-            raw = raw[len(callback) + 1 :].rstrip(";").rstrip(")")
+        raw = res.text.removeprefix("\ufeff").strip()
+        match = re.fullmatch(re.escape(callback) + r"\s*\((.*)\)\s*;?", raw, re.DOTALL)
+        return match[1].strip() if match else raw
+
+    def _passport(self, path, callback, **args):
+        raw = self._passport_body(path, callback, **args)
         try:
             result = json.loads(raw)
-        except ValueError:
-            raise BaiduError("请在百度官方客户端完成验证后再扫码") from None
+        except (ValueError, RecursionError):
+            raise BaiduError("百度扫码状态返回格式异常，无法确认登录") from None
         if not isinstance(result, dict):
             raise BaiduError(INVALID)
         return result
+
+    def _check_exchange(self, raw):
+        # The final QR response can be an HTML/JS callback instead of JSON.
+        # Only inspect its status. Never run a script or echo the response.
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            data = None
+        if isinstance(data, dict):
+            codes = [str(data[key]) for key in ("errno", "error_code") if key in data]
+            if "errInfo" in data:
+                info = data["errInfo"]
+                codes.append(str(info.get("no")) if isinstance(info, dict) else "")
+        else:
+            codes = re.findall(
+                r"""['"]?\berrInfo\b['"]?\s*:\s*\{[^{}]{0,1024}?['"]?\bno\b['"]?\s*:\s*['"]?(-?\d+)['"]?\s*(?=[,}])""",
+                raw,
+            )
+            if not codes:
+                raise BaiduError("百度扫码确认回调格式异常，未完成绑定")
+        if any(code in {"400101", "400023", "8001", "-62", "-20"} for code in codes):
+            raise BaiduError("百度要求本人验证，请先在官方客户端处理")
+        if any(code != "0" for code in codes):
+            raise BaiduError("百度未确认扫码登录，未更换账号")
+        # This client is created for one QR attempt only. A success message
+        # alone (or a session limited to Passport) cannot authorize Netdisk.
+        if not any(
+            c.name == "BDUSS"
+            and c.value
+            and c.domain.lstrip(".") in ("baidu.com", "pan.baidu.com")
+            and c.path == "/"
+            and not c.is_expired()
+            for c in self.http.cookies.jar
+        ):
+            raise BaiduError("百度未建立网盘登录会话，未完成绑定")
 
     def start(self):
         challenge = _check(
@@ -389,7 +427,7 @@ class BaiduLogin(Baidu):
             return None
         if str(channel.get("status")) != "0" or not channel.get("v"):
             raise BaiduError("百度授权未完成，请重新扫码")
-        self._passport(
+        raw = self._passport_body(
             "/v3/login/main/qrbdusslogin",
             "bd__cbs__login",
             v=int(time.time() * 1000),
@@ -400,14 +438,24 @@ class BaiduLogin(Baidu):
             time=int(time.time()),
             alg="v3",
         )
-        self.request(PAN + "/disk/main")
-        self.request(
-            PASSPORT + "/v3/login/api/auth/", dict(return_type=5, tpl="netdisk", u=PAN + "/disk/main")
-        )
-        uid, account = self.identity()
-        self.ls("/", first_only=True)
-        quota = _json(self.request(PCS + "quota", dict(method="info", app_id=266719)))
-        if quota.get("error_code") or not {"quota", "used"} <= quota.keys():
+        self._check_exchange(raw)
+        stage = "同步网盘登录状态"
+        try:
+            self.request(PAN + "/disk/main")
+            self.request(
+                PASSPORT + "/v3/login/api/auth/", dict(return_type=5, tpl="netdisk", u=PAN + "/disk/main")
+            )
+            stage = "核对百度账号"
+            uid, account = self.identity()
+            stage = "读取百度根目录"
+            self.ls("/", first_only=True)
+            stage = "读取百度容量"
+            quota = _json(self.request(PCS + "quota", dict(method="info", app_id=266719)))
+        except BaiduError as exc:
+            raise BaiduError(f"{stage}失败，{exc}") from None
+        if str(quota.get("error_code", 0)) != "0" or not all(
+            str(quota.get(key, "")).isdecimal() for key in ("quota", "used")
+        ):
             raise BaiduError("百度容量验证失败，未更换账号")
         jar = [
             {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path}

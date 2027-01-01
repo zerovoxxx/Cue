@@ -42,9 +42,9 @@ def register_baidu(app, engine, guard):
         return result
 
     @app.post("/api/site/test")
-    def test_site():
+    def test_site(after_verification: bool = False):
         guard()
-        flow.site.search("电影")
+        flow.site.search("电影", after_verification=after_verification)
         return {"ok": True}
 
     @app.delete("/api/site")

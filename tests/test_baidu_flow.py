@@ -204,7 +204,16 @@ def test_jujutsu_season_one_mixed_pack(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("rss_only", [True, False], ids=["rss", "rss-with-html"])
-def test_native_binding_full_sync_and_no_secret_leak(tmp_path, monkeypatch, caplog, rss_only):
+@pytest.mark.parametrize(
+    "exchange_body",
+    [
+        "{}",
+        "<html><script>callback({'errInfo':{'no':'0'}})</script></html>",
+        "bd__cbs__login({errInfo:{no:'0',msg:'OK'}});",
+    ],
+    ids=["json", "html-callback", "js-callback"],
+)
+def test_native_binding_full_sync_and_no_secret_leak(tmp_path, monkeypatch, caplog, rss_only, exchange_body):
     app = create_app(tmp_path, worker=False)
     engine = app.state.engine
     c = client_for(app)
@@ -230,8 +239,8 @@ def test_native_binding_full_sync_and_no_secret_leak(tmp_path, monkeypatch, capl
         if path == "/v3/login/main/qrbdusslogin":
             return httpx.Response(
                 200,
-                json={},
-                headers={"Set-Cookie": "fixture=qr-private-test; Domain=.baidu.com; Path=/; Secure"},
+                text=exchange_body,
+                headers={"Set-Cookie": "BDUSS=qr-private-test; Domain=.baidu.com; Path=/; Secure"},
             )
         if path in ("/disk/main", "/v3/login/api/auth/"):
             return httpx.Response(200)
@@ -286,6 +295,57 @@ def test_native_binding_full_sync_and_no_secret_leak(tmp_path, monkeypatch, capl
     raw = engine.store.path.read_bytes() + caplog.text.encode()
     for secret in (b"fake-ticket-private", b"qr-private-test", b"fixture-private", b"DemoShare1", b"Q7aP"):
         assert secret not in raw
+
+
+@pytest.mark.parametrize(
+    "body,domain,expected",
+    [
+        ('{"errInfo":{"no":"400101","msg":"private-response"}}', ".baidu.com", "本人验证"),
+        ("<script>callback({'errInfo':{'no':400023}})</script>", "", "本人验证"),
+        ("bd__cbs__login({errInfo:{no:'17'}});", ".baidu.com", "未确认"),
+        ('{"errno":-1}', ".baidu.com", "未确认"),
+        ('{"errInfo":{"no":0}}', "", "未建立"),
+        ('{"errInfo":{"no":0}}', ".passport.baidu.com", "未建立"),
+        ("<html>private-response</html>", ".baidu.com", "格式"),
+    ],
+)
+def test_qr_exchange_failure_keeps_previous_account(tmp_path, caplog, body, domain, expected):
+    app = create_app(tmp_path, worker=False)
+    engine = app.state.engine
+    configure(app)
+    before = engine.store.connection("baidu")
+    c = client_for(app)
+    paths = []
+
+    def respond(req):
+        path = req.url.path
+        paths.append(path)
+        if path == "/v2/api/getqrcode":
+            return httpx.Response(
+                200, json={"errno": 0, "sign": "test", "imgurl": "//passport.baidu.com/image"}
+            )
+        if path == "/image":
+            return httpx.Response(200, content=b"\x89PNG\r\n\x1a\n")
+        if path == "/channel/unicast":
+            return httpx.Response(200, json={"errno": 0, "channel_v": {"status": 0, "v": "private-ticket"}})
+        if path == "/v3/login/main/qrbdusslogin":
+            headers = (
+                {"Set-Cookie": f"BDUSS=private-session; Domain={domain}; Path=/; Secure"} if domain else {}
+            )
+            return httpx.Response(200, text=body, headers=headers)
+        raise AssertionError("A rejected login must stop before making any account requests")
+
+    engine.baidu.transport = httpx.MockTransport(respond)
+    caplog.set_level("INFO")
+    qr = c.post("/api/baidu/qr/start").json()
+    url = "/api/baidu/qr/poll?id=" + qr["id"]
+    result = c.post(url)
+    assert result.status_code == 400 and expected in result.text
+    assert c.post(url).status_code == 400
+    assert len(paths) == 4
+    assert engine.store.connection("baidu") == before
+    for secret in ("private-response", "private-session", "private-ticket"):
+        assert secret not in result.text + caplog.text
 
 
 def test_only_three_invalid_shares_then_wait(tmp_path, monkeypatch):
@@ -478,6 +538,70 @@ def test_site_access_pause_and_retry_after_persist(tmp_path):
             app.state.engine.baidu.site.transport = httpx.MockTransport(limited)
             assert client_for(app).get("/api/site/works?q=movie").status_code == 400
         assert len(count) == 1
+
+
+@pytest.mark.parametrize(
+    "body,expected,paused",
+    [
+        ("not-json private-text", "JSON", False),
+        ({"code": 0, "msg": "请先登录 private-text"}, "登录", True),
+        ({"code": 403, "message": "private-text"}, "验证", True),
+        ({"code": 429, "message": "private-text"}, "频率", False),
+        ({"msg": "private-text"}, "分页", False),
+        ({"page": {"curr": 1, "pages": 1}, "inlist": "private-text"}, "列表", False),
+    ],
+)
+def test_site_test_reports_only_safe_failure_reasons(tmp_path, body, expected, paused):
+    app = create_app(tmp_path, worker=False)
+    configure(app)
+    attempts = []
+
+    def respond(req):
+        attempts.append(req.url.path)
+        if isinstance(body, str):
+            return httpx.Response(200, text=body)
+        return httpx.Response(200, json=body)
+
+    engine = app.state.engine
+    engine.baidu.site.transport = httpx.MockTransport(respond)
+    client = client_for(app)
+    result = client.post("/api/site/test")
+    assert result.status_code == 400 and expected in result.json()["detail"]
+    assert bool(engine.store.get_setting("site_paused", "")) == paused
+    assert "private-text" not in result.text + client.get("/api/cue/state").text
+    if paused or expected == "频率":
+        assert client.post("/api/site/test").status_code == 400
+    assert attempts == ["/res/search"]
+
+
+def test_expired_browser_verification_stops_search_until_manual_success(tmp_path):
+    app = create_app(tmp_path, worker=False)
+    configure(app)
+    site = app.state.engine.baidu.site
+    site.interval = 0
+    client = client_for(app)
+    seen = []
+    expired = {"code": -99, "msg": "浏览器验证已过期 private-text"}
+    pages = iter([expired, expired, {"page": {"pages": 0}, "inlist": []}])
+
+    def respond(req):
+        seen.append(req.url.path)
+        return httpx.Response(200, json=next(pages))
+
+    site.transport = httpx.MockTransport(respond)
+    test_url = "/api/site/test"
+    result = client.post(test_url)
+    assert result.status_code == 400 and "浏览器验证" in result.text and "过期" in result.text
+    assert "private-text" not in result.text
+    assert client.get("/api/site/works?q=movie").status_code == 400
+    assert client.post(test_url).status_code == 400
+    assert len(seen) == 1
+    assert client.post(test_url + "?after_verification=true").status_code == 400
+    assert client.get("/api/cue/state").json()["site_can_recheck"]
+    assert len(seen) == 2
+    assert client.post(test_url + "?after_verification=true").is_success
+    assert not client.get("/api/cue/state").json()["site_message"]
+    assert len(seen) == 3
 
 
 def test_legacy_schema_migration_preserves_tasks(tmp_path):

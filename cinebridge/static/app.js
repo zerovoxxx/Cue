@@ -3833,12 +3833,12 @@ volumes:
     const c = d.baidu?.config;
     return `<div class="stack bd-panel">
       <div class="setting-head"><strong>资源站</strong>
-        ${d.site ? `<div class="row-actions"><button type="button" class="text-link" data-action="bd-test">检测连接</button>
+        ${d.site ? `<div class="row-actions"><button type="button" class="text-link" data-action="bd-test" data-recheck="${!!d.site_can_recheck}">${d.site_can_recheck ? "已完成验证，复查" : "检测连接"}</button>
          <button type="button" class="text-link danger" data-action="bd-remove">移除</button></div>` : ""}
       </div>
-      <div class="help">${esc(d.site_message || (d.site ? "已保存本站授权，失效后在这里更新。" : "在自己的浏览器登录资源站，填入本站 Cookie。仅在 Cue 本地加密保存。"))}</div>
+      <div class="help" id="bd-site-status" role="status">${esc(d.site_message || (d.site ? "已保存本站授权。检测连接只检查已保存的授权。" : "请使用本站允许的个人授权。仅在 Cue 本地加密保存。"))}</div>
       <div class="input-row">
-        <input id="bd-site" class="input" type="password" autocomplete="off" placeholder="本站 Cookie" aria-label="本站 Cookie">
+        <input id="bd-site" class="input" type="password" autocomplete="new-password" spellcheck="false" placeholder="本站 Cookie" aria-label="本站 Cookie">
         <button type="button" class="ghost btn-sm" data-action="bd-bind">${d.site?"更新授权":"保存授权"}</button>
       </div>
       <div class="setting-head"><strong>百度网盘${c ? " · "+esc(c.account) : ""}</strong>
@@ -3961,8 +3961,25 @@ volumes:
       field.value="";
       showToast("已加密保存资源站授权");
     } else if(action==="bd-test") {
-      await post("/api/site/test");
-      showToast("资源站连接正常");
+      const status = $("#bd-site-status");
+      if ($("#bd-site").value.trim()) {
+        status.textContent = "输入框有未保存的内容。请先确认更新授权，或清空输入框检测已保存的授权。";
+        return;
+      }
+      const recheck = btn.dataset.recheck === "true";
+      status.textContent = "正在检测已保存的授权…";
+      try {
+        await post("/api/site/test" + (recheck ? "?after_verification=true" : ""));
+        status.textContent = "资源站搜索正常。获取网盘分享时会单独检查访问权限。";
+      } catch (err) {
+        status.textContent = sanitizeUserErrorMessage(err, "资源站连接检测未完成");
+      }
+      await loadState({silent:true});
+      if (btn.isConnected) {
+        btn.dataset.recheck = String(!!state.data.site_can_recheck);
+        btn.textContent = state.data.site_can_recheck ? "已完成验证，复查" : "检测连接";
+      }
+      return;
     } else if(action==="bd-root") {
       const root=$("#bd-root").value.trim();
       if(!root.startsWith("/")) throw new Error("请填写以 / 开头的目录");
