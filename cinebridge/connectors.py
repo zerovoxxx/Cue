@@ -1146,21 +1146,23 @@ def choose_candidate(title, year, candidates, allow_single_episode: bool = True)
     if not eligible:
         return None
 
-    def rank_key(r):
-        name = f"{r.get('name', '')} {r.get('title', '')}"
-        not_raw_disc = not _is_raw_disc(name)
-        not_single_ep = not _is_single_episode(name)
-        res = _extract_resolution(r)
-        r_year = r.get("year")
-        exact_year = (int(r_year) == int(year)) if (year and r_year) else False
-        has_cn_sub = bool(re.search(r"中字|中文字幕|简繁|双语|国英|国粤|特效字幕", name))
-        has_hdr_dv = bool(re.search(r"(?i)杜比视界|dolby\s*vision|\bdovi\b|hdr", name))
-        sz = _extract_size_bytes(r)
-        # 单文件 4K 倾向合理高码率体积（4GB~65GB 优先于超大或未知 0 字节）
-        reasonable_size = 1 if (4 * 1024**3 <= sz <= 65 * 1024**3) else (0 if sz > 0 else -1)
-        return (not_raw_disc, not_single_ep, res, exact_year, has_cn_sub, has_hdr_dv, reasonable_size, sz)
+    return max(eligible, key=lambda r: version_rank(r, year))
 
-    return max(eligible, key=rank_key)
+
+def version_rank(r, year):
+    name = f"{r.get('name', '')} {r.get('title', '')}"
+    not_raw_disc = not _is_raw_disc(name)
+    not_single_ep = not _is_single_episode(name)
+    res = _extract_resolution(r)
+    r_year = r.get("year")
+    exact_year = (int(r_year) == int(year)) if (year and r_year) else False
+    has_cn_sub = bool(re.search(r"中字|中文字幕|简繁|双语|国英|国粤|特效字幕", name))
+    has_hdr_dv = bool(re.search(r"(?i)杜比视界|dolby\s*vision|\bdovi\b|hdr", name))
+    sz = _extract_size_bytes(r)
+    # 单文件 4K 倾向合理高码率体积（4GB~65GB 优先于超大或未知 0 字节）
+    reasonable_size = 1 if (4 * 1024**3 <= sz <= 65 * 1024**3) else (0 if sz > 0 else -1)
+    return (not_raw_disc, not_single_ep, res, exact_year, has_cn_sub, has_hdr_dv, reasonable_size, sz)
+
 
 
 _DOUBAN_SEC_VERIFY_HINT = (

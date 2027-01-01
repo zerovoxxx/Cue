@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from .baidu_flow import BaiduFlow
 from .cd2 import CD2
 from .connectors import (
     AlistSource,
@@ -23,6 +24,7 @@ from .core import is_safe_user_error, normalize_magnet
 from .p115 import P115AuthError, P115Direct
 
 DRIVE_KINDS = ("p115", "cd2")
+MAGNET_SOURCES = ("gateway", "alist", "json")
 DEFAULT_PUBLIC_GATEWAY = "https://cue-api.nyork.cn"
 BUILTIN_SOURCE_ID = "builtin-gateway"
 _ORIG_DOUBAN_FETCH = DoubanSource.fetch
@@ -40,6 +42,7 @@ class Engine:
 
     def __init__(self, store, downloader_factory=None, default_gateway: str = ""):
         self.store = store
+        self.baidu = BaiduFlow(store)
         self.downloader_factory = downloader_factory or _default_downloader
         self.default_gateway = (default_gateway or "").strip()
         self.lock = threading.RLock()
@@ -87,7 +90,7 @@ class Engine:
         active_sources = [
             c
             for c in self.store.connections(private=True)
-            if c["kind"] not in DRIVE_KINDS and c["enabled"]
+            if c["kind"] in MAGNET_SOURCES and c["enabled"]
         ]
         if not active_sources and self.default_gateway:
             active_sources = [self._builtin_source_conn()]
@@ -193,6 +196,10 @@ class Engine:
         return magnet
 
     def enqueue_resource(self, rid, downloader_id=""):
+        if rid.startswith("bd-"):
+            if downloader_id not in ("", "baidu"):
+                raise ValueError("百度分享只能转存至百度网盘")
+            return self.baidu.manual(rid)
         if not downloader_id:
             choices = [c for c in self.store.connections() if c["kind"] in DRIVE_KINDS and c["enabled"]]
             if choices:
@@ -208,6 +215,8 @@ class Engine:
     def tick(self):
         with self._tick_lock:
             self._tick()
+            if not self.stop_event.is_set():
+                self.baidu.tick()
             self.last_tick = time.time()
 
     def _safe_update_polled_task(self, tid, **fields) -> bool:
@@ -279,6 +288,8 @@ class Engine:
         remotes_cache: dict[str, object] = {}
         try:
             for task in self.store.tasks():
+                if task.get("kind") == "baidu":
+                    continue
                 if task["status"] not in ("submitted", "downloading", "downloaded", "needs_review"):
                     self._verify_retries.pop(task["id"], None)
                     continue
@@ -798,10 +809,17 @@ class Engine:
             if self.stop_event.is_set():
                 break
             now = time.time()
-            if item["status"] != "waiting" or now - item["last_search"] < 6 * 3600:
+            if item["status"] != "waiting" or (mode != "baidu" and now - item["last_search"] < 6 * 3600):
                 continue
             sub = self.store.subscription(item["subscription_id"])
             if not sub or not sub.get("enabled"):
+                continue
+            if mode == "baidu":
+                if sub.get("auto_download") and sub.get("downloader_id") == "baidu" and item["next_search_at"] <= now:
+                    if self.baidu.search_waiting(item):
+                        self.wake()
+                continue
+            if sub.get("downloader_id") == "baidu":
                 continue
             want_auto_dl = bool(sub.get("auto_download")) and bool(drive_conns)
             if not want_auto_dl and not magnet_mode:
@@ -823,6 +841,8 @@ class Engine:
                     db.execute("UPDATE watchlist SET last_search=? WHERE id=? AND status='waiting'", (next_ts, item["id"]))
                 continue
             if want_auto_dl:
+                if self.store.get_setting("mode") == "baidu" or cur_sub.get("downloader_id") == "baidu":
+                    continue
                 pref_did = cur_sub.get("downloader_id", "")
                 target_did = pref_did if pref_did in drive_ids else ""
                 try:
@@ -899,7 +919,16 @@ class Engine:
                     ):
                         with contextlib.suppress(ValueError):
                             self.sync(sub["id"], manual=False)
-                self.search_waiting()
+                if self.store.get_setting("mode") == "baidu":
+                    # Site requests are serialized off the scheduler. Do not wake a sleeping
+                    # worker for a disabled subscription or run a busy retry loop.
+                    if not self._search_waiting_lock.locked() and any(
+                        w["status"] == "waiting" and w["next_search_at"] <= time.time()
+                        for w in self.store.watchlist()
+                    ):
+                        threading.Thread(target=self.search_waiting,daemon=True,name="cue-site").start()
+                else:
+                    self.search_waiting()
                 self.store.cleanup_resources()
                 self.worker_error = ""
             except Exception:

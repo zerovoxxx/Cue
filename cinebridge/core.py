@@ -446,6 +446,8 @@ class Store:
             self.token = private_file(self.directory / "admin.token", secrets.token_urlsafe(32))
             self.path = self.directory / "cinebridge.db"
             self._last_resource_cleanup = 0.0
+            if self.path.is_file() and self.path.stat().st_size:
+                self._backup_legacy_tasks()
             with self.db() as db:
                 db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -479,6 +481,7 @@ class Store:
                     db.execute("ALTER TABLE watchlist ADD COLUMN best_name TEXT NOT NULL DEFAULT ''")
                 if "best_resolution" not in columns:
                     db.execute("ALTER TABLE watchlist ADD COLUMN best_resolution INTEGER NOT NULL DEFAULT 0")
+            self._upgrade_tasks()
         except PermissionError as exc:
             raise PermissionError(perm_msg) from exc
         except sqlite3.OperationalError as exc:
@@ -491,6 +494,73 @@ class Store:
                     os.chmod(db_file, 0o600)
         if not self.demo_mode:
             self.cleanup_resources()
+
+    def _backup_legacy_tasks(self):
+        """Take a consistent SQLite snapshot before the only table rebuild, even in WAL mode."""
+        target = self.directory / "cinebridge.pre-baidu.db"
+        with self.db() as db:
+            cols = {r[1] for r in db.execute("PRAGMA table_info(tasks)")}
+            if not cols or "kind" in cols or target.exists():
+                return
+            fd, tmp = tempfile.mkstemp(dir=self.directory, suffix=".db")
+            os.close(fd)
+            try:
+                with contextlib.closing(sqlite3.connect(tmp)) as backup:
+                    db.backup(backup)
+                    if backup.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                        raise ValueError("原任务库备份校验失败，未执行迁移")
+                os.replace(tmp, target)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(tmp)
+
+    def _upgrade_tasks(self):
+        """Atomically relax magnet-only columns once. Keep all original IDs, rows and links."""
+        with self.write_db() as db:
+            if "kind" in {row[1] for row in db.execute("PRAGMA table_info(tasks)")}:
+                return
+            db.execute("ALTER TABLE tasks RENAME TO tasks_legacy")
+            db.execute("""
+                CREATE TABLE tasks (
+                  id TEXT PRIMARY KEY, title TEXT NOT NULL, magnet TEXT, info_hash TEXT,
+                  downloader_id TEXT NOT NULL, folder TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+                  progress REAL NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]',
+                  created REAL NOT NULL, updated REAL NOT NULL,
+                  kind TEXT NOT NULL DEFAULT 'magnet', account_key TEXT, resource_key TEXT,
+                  work_key TEXT, subject_id TEXT, version TEXT, phase TEXT, origin TEXT,
+                  next_check REAL NOT NULL DEFAULT 0, checks INTEGER NOT NULL DEFAULT 0,
+                  media TEXT, attempt INTEGER NOT NULL DEFAULT 1,
+                  CHECK ((kind='magnet' AND info_hash IS NOT NULL AND magnet IS NOT NULL)
+                     OR (kind='baidu' AND info_hash IS NULL AND magnet IS NULL AND account_key IS NOT NULL
+                         AND resource_key IS NOT NULL AND phase IS NOT NULL)),
+                  UNIQUE(info_hash,downloader_id))""")
+            fields = (
+                "id,title,magnet,info_hash,downloader_id,folder,status,progress,message,files,created,updated"
+            )
+            db.execute(f"INSERT INTO tasks({fields}) SELECT {fields} FROM tasks_legacy")
+            if (
+                db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+                != db.execute("SELECT COUNT(*) FROM tasks_legacy").fetchone()[0]
+            ):
+                raise ValueError("任务数量校验失败，已撤销迁移")
+            db.execute("DROP TABLE tasks_legacy")
+            db.execute("CREATE INDEX idx_tasks_created ON tasks(created DESC)")
+            db.execute("""CREATE UNIQUE INDEX idx_shared ON tasks(account_key,resource_key)
+                          WHERE kind='baidu' AND status NOT IN ('failed','cancelled')""")
+            db.execute("CREATE INDEX idx_work ON tasks(account_key, work_key)")
+            db.execute("CREATE TABLE task_private(task_id TEXT PRIMARY KEY, payload BLOB NOT NULL)")
+            db.execute("ALTER TABLE watchlist ADD COLUMN next_search_at REAL NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE watchlist ADD COLUMN search_message TEXT NOT NULL DEFAULT ''")
+
+    def protect(self, data):
+        return self.cipher.encrypt(json.dumps(data, ensure_ascii=False).encode())
+
+    def task_private(self, tid):
+        with self.db() as db:
+            row = db.execute("SELECT payload FROM task_private WHERE task_id=?", (tid,)).fetchone()
+        if not row:
+            raise ValueError("未找到任务资料")
+        return json.loads(self.cipher.decrypt(row[0]))
 
     def seed_public_gateway(self, url):
         """Connect the public search gateway once on first start; deleting it is respected."""
@@ -622,7 +692,11 @@ class Store:
 
         cid = obj.get("id") or uuid.uuid4().hex
         kind = obj["kind"]
-        if kind not in ("alist", "json", "cd2", "gateway", "p115"):
+        if kind in ("baidu", "resource_site"):
+            cid = kind
+        elif cid in ("baidu", "resource_site"):
+            raise ValueError("该连接标识已保留")
+        if kind not in ("alist", "json", "cd2", "gateway", "p115", "baidu", "resource_site"):
             raise ValueError("未知连接类型")
         with self.write_db() as db:
             config = dict(obj.get("config", {}))
@@ -638,7 +712,18 @@ class Store:
                         for field in ("token",) if kind == "gateway" else ("token", "username", "password"):
                             if not config.get(field):
                                 config[field] = old["config"].get(field, "")
-            if kind == "p115":
+            if kind in ("baidu", "resource_site"):
+                cookie = config.get("cookie", "")
+                if kind == "resource_site" and (not cookie or "=" not in cookie or len(cookie) > 32768
+                        or not cookie.isascii() or not cookie.isprintable()):
+                    raise ValueError("登录信息格式不正确")
+                if kind == "baidu":
+                    if not config.get("jar") or not str(config.get("uid", "")).isdigit():
+                        raise ValueError("请先用百度网盘 App 扫码登录")
+                    config["root"] = normalize_cloud_path(config.get("root"))
+                else:
+                    config = {"cookie": cookie, "revision": uuid.uuid4().hex}
+            elif kind == "p115":
                 if not config.get("cookie"):
                     raise ValueError("请先用 115 App 扫码登录")
                 config["root"] = normalize_cloud_path(config.get("root"), default="/Cue影音")
@@ -688,6 +773,8 @@ class Store:
             out["has_cookie"] = bool(out["config"].pop("cookie", None))
             out["has_login"] = bool(out["config"].pop("username", None))
             out["config"].pop("password", None)
+            if out["kind"] in ("resource_site", "baidu"):
+                out["config"] = {k: cfg[k] for k in ("root", "account") if k in cfg}
         return out
 
     def connection(self, cid, private=False):
@@ -745,9 +832,11 @@ class Store:
 
     def delete_task(self, tid):
         with self.write_db() as db:
-            row = db.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()
+            row = db.execute("SELECT status,phase FROM tasks WHERE id=?", (tid,)).fetchone()
             if not row:
                 raise ValueError("任务不存在")
+            if row[1] in ("saved", "unknown", "writing"):
+                raise ValueError("请先核对百度任务，不能移除尚未确认的转存")
             if row[0] == "submitting":
                 raise ValueError("任务正在提交中，请稍后再试")
             db.execute(
@@ -756,6 +845,7 @@ class Store:
                 "WHERE task_id=?",
                 (tid,),
             )
+            db.execute("DELETE FROM task_private WHERE task_id=?", (tid,))
             db.execute("DELETE FROM tasks WHERE id=?", (tid,))
 
     def release_watchlist_task(self, tid, next_status="baseline"):
@@ -799,6 +889,8 @@ class Store:
                     sub = json.loads(raw_sub)
                 except ValueError:
                     continue
+                if sub.get("downloader_id") == "baidu":
+                    continue
                 if sub.get("downloader_id") in p115_ids or (not fallback_drive_id and sub.get("auto_download")):
                     if fallback_drive_id and sub.get("auto_download"):
                         sub["downloader_id"] = fallback_drive_id
@@ -816,6 +908,13 @@ class Store:
             out["files"] = files if isinstance(files, list) else []
         except (ValueError, TypeError):
             out["files"] = []
+        if out["kind"] == "baidu":
+            out["media"] = json.loads(out["media"] or "{}")
+        else:
+            for key in ("kind", "subject_id", "checks", "media", "version", "phase", "origin", "attempt"):
+                out.pop(key)
+        for key in ("resource_key", "account_key", "work_key", "next_check"):
+            out.pop(key)
         return out
 
     def task(self, tid):
@@ -843,7 +942,7 @@ class Store:
 
     def claim(self):
         with self.write_db() as db:
-            row = db.execute("SELECT id FROM tasks WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+            row = db.execute("SELECT id FROM tasks WHERE kind='magnet' AND status='queued' ORDER BY created LIMIT 1").fetchone()
             if not row:
                 return None
             db.execute("UPDATE tasks SET status='submitting',updated=? WHERE id=?", (time.time(), row[0]))
@@ -852,6 +951,8 @@ class Store:
 
     def recover(self):
         with self.write_db() as db:
+            db.execute("UPDATE tasks SET status='queued' WHERE kind='baidu' AND phase='prepare' AND status='submitting'")
+            db.execute("UPDATE tasks SET phase='unknown' WHERE kind='baidu' AND phase='writing'")
             db.execute(
                 "UPDATE tasks SET status='needs_review',message='服务重启，正在核对远端提交结果' WHERE status='submitting'"
             )
@@ -1108,21 +1209,21 @@ class Store:
                 )
                 if not t_row or t_row[0] in ("cancelled", "failed"):
                     can_reset = True
-                elif not db.execute("SELECT 1 FROM connections WHERE id=?", (t_row[1],)).fetchone():
+                elif t_row[1] != "baidu" and not db.execute("SELECT 1 FROM connections WHERE id=?", (t_row[1],)).fetchone():
                     can_reset = True
             if can_reset:
-                db.execute("UPDATE watchlist SET status='waiting', task_id=NULL, last_search=0 WHERE id=?", (wid,))
+                db.execute("UPDATE watchlist SET status='waiting', task_id=NULL, last_search=0, next_search_at=0, search_message='' WHERE id=?", (wid,))
             updated = db.execute("SELECT * FROM watchlist WHERE id=?", (wid,)).fetchone()
             return dict(updated)
 
     def watch_all_baseline(self):
         with self.write_db() as db:
             cur = db.execute(
-                "UPDATE watchlist SET status='waiting', task_id=NULL, last_search=0 "
+                "UPDATE watchlist SET status='waiting', task_id=NULL, last_search=0, next_search_at=0, search_message='' "
                 "WHERE status IN ('baseline', 'needs_review') "
                 "OR (status='queued' AND (task_id IS NULL OR task_id NOT IN "
                 "(SELECT id FROM tasks WHERE status NOT IN ('cancelled', 'failed') "
-                "AND downloader_id IN (SELECT id FROM connections))))"
+                "AND (kind='baidu' OR downloader_id IN (SELECT id FROM connections)))))"
             )
             count = cur.rowcount
             for (raw_sub,) in db.execute("SELECT data FROM subscriptions ORDER BY rowid").fetchall():

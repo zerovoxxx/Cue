@@ -2164,3 +2164,34 @@ dialog > #toast {
     inset: auto auto 12px 50%;
   }
 }
+
+/* Baidu connection, catalog and inline versions */
+.bd-panel { margin-top: 14px; gap: 10px; }
+.bd-panel .setting-head { margin: 4px 0 0; gap: 10px; flex-wrap: wrap; }
+.bd-panel strong, .drawer-body .setting-head strong { font-size: 14px; color: var(--ink-strong); }
+.bd-panel .help { margin: 0; overflow-wrap: anywhere; }
+#bd-qr:not(:empty) { display: grid; justify-items: center; gap: 8px; }
+#bd-qr img { width: 174px; height: 174px; padding: 9px; background: white; border-radius: 15px; }
+.bd-dirs { max-height: 168px; overflow: auto; display: grid; }
+.bd-dirs button { padding: 6px; text-align: left; overflow-wrap: anywhere; }
+.bd-tabs { margin: 0 0 16px; }
+.bd-works { margin-bottom: 22px; }
+.bd-work + .bd-work { border-top: 1px solid rgba(150,150,150,0.18); }
+.bd-work > button { width: 100%; display: flex; align-items: center; gap: 12px; cursor: pointer;
+  background: transparent; border: none; padding: 12px 4px; text-align: left; justify-content: space-between; }
+.bd-work > button .text-link { white-space: nowrap; }
+.bd-versions { padding: 10px 12px; background: rgba(140,155,170,.08); border-radius: 14px; margin-bottom: 10px; }
+.bd-versions .help { overflow-wrap: anywhere; }
+.bd-versions .row-item { padding-inline: 0; }
+.row-sub { overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  .bd-panel .input-row { flex-wrap: wrap; }
+  .bd-panel .input-row input { min-width: 120px; }
+  .bd-versions .row-item { flex-wrap: wrap; }
+  .bd-versions .row-main { flex-basis: 100%; }
+}
+
+@media (max-width: 720px) {
+  body.has-drawer .dock-wrap .liquid-dock, body.has-drawer .dock-wrap .liquid-dock * { pointer-events: none; }
+  .bd-panel .row-actions, .drawer-body .setting-head .row-actions { width: auto; }
+}

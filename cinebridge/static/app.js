@@ -1313,11 +1313,11 @@
       .map((t) => `${t.id}:${t.status}:${Math.round(t.progress || 0)}:${t.message || ""}`)
       .join("|");
     const wl = (data.watchlist || [])
-      .map((w) => `${w.id}:${w.status}:${w.task_id || ""}:${w.best_magnet ? 1 : 0}`)
+      .map((w) => `${w.id}:${w.status}:${w.search_message||""}:${w.task_id || ""}:${w.best_magnet ? 1 : 0}`)
       .join("|");
     const srcs = (data.sources || []).map((s) => `${s.id}:${s.enabled}`).join(",");
     const remoteFlag = `${Boolean(data.remote_password_enabled)}:${Boolean(data.is_external_request)}:${data.lan_url || ""}`;
-    return `${data.mode}|${data.has_source}|${data.setup_done}|${remoteFlag}|${drive}|${douban}|${srcs}|${tasks}|${wl}`;
+    return `${data.mode}|${data.baidu?.config?.account}|${data.baidu?.config?.root}|${data.site?.id}|${data.site_message}|${data.has_source}|${data.setup_done}|${remoteFlag}|${drive}|${douban}|${srcs}|${tasks}|${wl}`;
   }
 
   /* ---------- 数据源构建（4K 精选 & 我的片单） ---------- */
@@ -1338,6 +1338,10 @@
     return 0;
   }
 
+  function showTaskList(d) {
+    return d?.mode==="115" || d?.mode==="baidu" || d?.tasks?.some(t=>t.kind==="baidu");
+  }
+
   function taskMaps() {
     const byId = new Map();
     const byHash = new Map();
@@ -1345,6 +1349,7 @@
     for (const t of state.data?.tasks || []) {
       if (t.status === "cancelled") continue;
       byId.set(t.id, t);
+      if(t.kind==="baidu") continue;
       if (t.info_hash) {
         const prevH = byHash.get(t.info_hash);
         if (!prevH || taskStatusRank(t.status) > taskStatusRank(prevH.status)) {
@@ -1396,13 +1401,16 @@
   function buildMineDeck() {
     const d = state.data;
     if (!d) return [];
-    const is115Mode = d.mode === "115";
+    const is115Mode = showTaskList(d);
     const items = [];
     const seenTitles = new Set();
     const wlByCleanTitle = new Map();
+    const linkedWorks = new Map();
+    const useSubjects = d.site || d.baidu || d.tasks?.some(t=>t.kind==="baidu");
 
     for (const w of d.watchlist || []) {
-      const ck = cleanMovieTitle(w.title).toLowerCase();
+      const ck = useSubjects ? "subject-"+w.subject_id : cleanMovieTitle(w.title).toLowerCase();
+      if (w.task_id) linkedWorks.set(w.task_id,ck);
       if (ck && !wlByCleanTitle.has(ck)) wlByCleanTitle.set(ck, w);
     }
 
@@ -1412,7 +1420,8 @@
       for (const t of d.tasks || []) {
         if (t.status === "cancelled") continue;
         const clean = cleanMovieTitle(t.title);
-        const ck = clean.toLowerCase();
+        const ck = t.kind==="baidu" ? (t.subject_id ? "subject-"+t.subject_id : "task-"+t.id) :
+          (linkedWorks.get(t.id) || clean.toLowerCase());
         if (!bestTaskByClean.has(ck)) {
           orderedKeys.push(ck);
           bestTaskByClean.set(ck, { task: t, clean });
@@ -1448,6 +1457,10 @@
           statusMeta = "入库待核对";
         }
 
+        if(t.kind==="baidu") {
+          statusMeta=t.message;
+          statusTone=t.status==="completed"?"ok":t.status==="queued"?"blue":"";
+        }
         const yr = t.year || matchedWl?.year;
         items.push({
           key: `task-${t.id}`,
@@ -1469,7 +1482,7 @@
     const subEnabled = Boolean(d.douban?.enabled);
     for (const w of d.watchlist || []) {
       const clean = cleanMovieTitle(w.title);
-      const ck = clean.toLowerCase();
+      const ck = useSubjects ? "subject-"+w.subject_id : clean.toLowerCase();
       if (seenTitles.has(ck)) continue;
 
       const linkedTask = is115Mode && w.task_id ? byId.get(w.task_id) : null;
@@ -1546,7 +1559,11 @@
     } else {
       modePill.hidden = false;
       modeDot.className = "status-dot";
-      if (d.mode === "115") {
+      if (d.mode === "baidu") {
+        modeDot.classList.add(d.baidu && d.site && !d.site_message ? "ok":"warn");
+        modeLabel.textContent=d.baidu && d.site && !d.site_message ? "百度自动入库" : "百度入库待配置";
+        modePill.title=d.site_message || d.baidu?.config?.root || "点击配置百度网盘";
+      } else if (d.mode === "115") {
         if (d.has_115) {
           modeDot.classList.add("ok");
           const acct = d.drive?.config?.account || d.drive?.name || "115";
@@ -1567,9 +1584,9 @@
     const runningTasks = (d.tasks || []).filter((t) =>
       ["queued", "submitting", "submitted", "downloading", "downloaded"].includes(t.status)
     );
-    const issueTasks = (d.tasks || []).filter((t) => t.status === "failed" || t.status === "needs_review");
+    const issueTasks = (d.tasks || []).filter((t) => t.status === "failed" || t.status === "paused" || t.status === "needs_review");
     const tasksDot = $(".status-dot", tasksPill);
-    if (d.mode === "115" && !d.demo_mode && (runningTasks.length > 0 || issueTasks.length > 0)) {
+    if (showTaskList(d) && !d.demo_mode && (runningTasks.length > 0 || issueTasks.length > 0)) {
       tasksPill.hidden = false;
       if (runningTasks.length > 0) {
         if (tasksDot) tasksDot.className = "status-dot blue";
@@ -1603,9 +1620,9 @@
     }
 
     if (openSheetLabel && openSheetBtn) {
-      if (d.mode === "115") {
+      if (showTaskList(d)) {
         openSheetLabel.textContent = "列表 / 任务";
-        openSheetBtn.title = "查看豆瓣想看列表与 115 入库任务";
+        openSheetBtn.title = "查看豆瓣想看列表与网盘入库任务";
       } else {
         openSheetLabel.textContent = "列表";
         openSheetBtn.title = "查看想看片单列表";
@@ -1625,13 +1642,13 @@
     if (activeDeckKey() === "mine") {
       const wl = d.watchlist || [];
       const wlCount = wl.length;
-      if (d.mode === "115") {
+      if (showTaskList(d)) {
         const completedCount = (d.tasks || []).filter((t) => t.status === "completed").length;
         if (d.douban) {
-          return `${doubanDisplayName(d.douban)} 的豆瓣想看 ${wlCount} 部 · 已入 115 网盘 ${completedCount} 部`;
+          return `${doubanDisplayName(d.douban)} 的豆瓣想看 ${wlCount} 部 · 已入库 ${completedCount} 部`;
         }
         if (completedCount > 0) {
-          return `我的片库 · 已入 115 网盘 ${completedCount} 部`;
+          return `我的片库 · 已入库 ${completedCount} 部`;
         }
         return "绑定豆瓣或存入影片后，你的私人海报墙会自动呈现在这里";
       }
@@ -1649,6 +1666,7 @@
       }
       return "绑定豆瓣账号后，你在豆瓣点「想看」的电影会自动呈现在这里";
     }
+    if (d.mode === "baidu") return d.site_message || "在豆瓣点「想看」，自动选片转存到百度网盘";
     if (d.mode === "115") {
       return d.has_115
         ? "在豆瓣点一下「想看」，自动收 4K / 1080P 高清片存入 115 网盘"
@@ -2129,7 +2147,7 @@
 
     syncMineDefaultIndexIfNeeded();
 
-    const hasSources = Boolean(d.has_source || (d.sources || []).length > 0);
+    const hasSources = Boolean(d.site || d.has_source || (d.sources || []).length > 0);
     const noticeHtml = !hasSources && !d.demo_mode
       ? `<button type="button" class="hero-notice-btn" data-action="open-settings-advanced">尚未配置片源接口 · 点击接入 ›</button>`
       : "";
@@ -2359,7 +2377,7 @@
       state.searchFilledFromCard = true;
       syncSearchInputDecor();
     }
-    runSearch(q);
+    runSearch(q, item.wlId && state.data?.watchlist?.find(w=>w.id===item.wlId));
   }
 
   window.addEventListener("resize", () => {
@@ -2454,6 +2472,7 @@
   }
 
   function cancelActiveSearch() {
+    state.sitePane = null;
     state.searchSeq += 1;
     if (state.searchAbort) {
       state.searchAbort.abort();
@@ -2552,7 +2571,7 @@
       ? `<button type="button" class="drawer-back-btn" data-action="back-to-sheet">‹ 返回列表</button>`
       : "";
 
-    if (state.searching) {
+    if (state.searching && !state.sitePane) {
       return `
         <div class="drawer-head">
           <div class="drawer-head-left">
@@ -2608,7 +2627,7 @@
         const copyBtnLabel = isWaitingCopy ? (knownMag ? "点此复制" : "获取中…") : "复制磁力";
         const copyBtnDisabled = isWaitingCopy && !knownMag ? " disabled" : "";
 
-        if (mode === "115") {
+        if (mode === "115" || ((state.data?.site || state.data?.baidu) && has115)) {
           if (matchedTask && matchedTask.status === "completed") {
             primaryBtn = `<span class="badge ok">已入库 115</span>`;
           } else if (
@@ -2662,7 +2681,7 @@
         <div class="drawer-head-left">
           ${backBtnHtml}
           <h2 class="drawer-title" id="drawer-title">${headTitle}</h2>
-          <span class="drawer-sub num">共 ${filtered.length} 条可用源</span>
+          <span class="drawer-sub num">${state.sitePane ? "按作品查看百度分享 · " : ""}${filtered.length} 条磁力</span>
         </div>
         <div class="drawer-head-right">
           <div class="segmented compact" role="tablist" aria-label="画质筛选">
@@ -2674,8 +2693,11 @@
         <button type="button" class="icon-close" data-action="close-drawer" aria-label="关闭">×</button>
       </div>
       <div class="drawer-body">
-        ${errBanner}
-        ${rows ? `<ul class="row-list ${animateRows ? "stagger-in" : ""}">${rows}</ul>` : emptyHtml}
+        ${siteRows()}
+        ${state.sitePane && state.sourceTab==="baidu" ? "" : `
+          ${state.sitePane ? '<div class="setting-head"><strong>磁力</strong></div>' : ""}
+          ${errBanner}
+          ${state.searching ? '<div class="empty-row">正在查询磁力…</div>' : rows ? `<ul class="row-list ${animateRows ? "stagger-in" : ""}">${rows}</ul>` : emptyHtml}`}
       </div>
     `;
   }
@@ -2685,7 +2707,7 @@
     if (!d) return "";
     const wl = d.watchlist || [];
     const sub = d.douban;
-    const is115Mode = d.mode === "115";
+    const is115Mode = showTaskList(d);
     const kw = state.sheetFilter.trim().toLowerCase();
     const filteredWl = kw
       ? wl.filter(
@@ -2704,16 +2726,18 @@
       .map((w) => {
         const clean = cleanMovieTitle(w.title);
         const linked =
-          is115Mode && ((w.task_id && byId.get(w.task_id)) || byCleanTitle.get(clean.toLowerCase()));
+          is115Mode && ((w.task_id && byId.get(w.task_id)) || (!d.site && !d.baidu && byCleanTitle.get(clean.toLowerCase())));
 
         let badge = `<span class="badge">既往想看</span>`;
         let watchBtn = "";
-        let extraBtn = `<button type="button" class="primary btn-sm" data-action="quick-search" data-title="${esc(clean)}">Cue 搜片</button>`;
+        let extraBtn = `<button type="button" class="primary btn-sm" data-action="quick-search" data-wid="${esc(w.id)}" data-title="${esc(clean)}">Cue 搜片</button>`;
 
-        if (is115Mode && linked) {
+        if(linked?.kind==="baidu") {
+          badge=`<span class="badge ${linked.status==="completed"?"ok":"blue"}">${esc(linked.message)}</span>`;
+        } else if (is115Mode && linked) {
           if (linked.status === "completed") {
             badge = `<span class="badge ok">已入库 115</span>`;
-            extraBtn = `<button type="button" class="ghost btn-sm" data-action="quick-search" data-title="${esc(clean)}">重搜</button>`;
+            extraBtn = `<button type="button" class="ghost btn-sm" data-action="quick-search" data-wid="${esc(w.id)}" data-title="${esc(clean)}">重搜</button>`;
           } else if (["queued", "submitting", "submitted", "downloading", "downloaded"].includes(linked.status)) {
             badge = `<span class="badge blue">正在存 115</span>`;
             extraBtn = "";
@@ -2723,7 +2747,7 @@
           badge = `<span class="badge ok">已找到${rTag ? ` ${rTag}` : "高清"}磁力</span>`;
           extraBtn = `<button type="button" class="primary btn-sm" data-action="copy-raw-magnet" data-magnet="${esc(w.best_magnet)}">复制磁力</button>`;
         } else if (w.status === "waiting" && sub?.enabled) {
-          badge = `<span class="badge blue">自动追更中</span>`;
+          badge = `<span class="badge blue">${esc(w.search_message || "自动追更中")}</span>`;
         } else if (w.status === "baseline" || w.status === "needs_review") {
           badge = `<span class="badge">既往想看</span>`;
           watchBtn = `<button type="button" class="ghost btn-sm" data-action="watch-item" data-wid="${esc(w.id)}">开启追更</button>`;
@@ -2752,7 +2776,7 @@
   function renderSheetDrawerHtml(animateRows = false) {
     const d = state.data;
     if (!d) return "";
-    const is115Mode = d.mode === "115";
+    const is115Mode = showTaskList(d);
     const wl = d.watchlist || [];
     const tasks = (d.tasks || []).filter((t) => t.status !== "cancelled");
     if (!is115Mode && state.sheetTab === "tasks") {
@@ -2810,6 +2834,7 @@
     } else {
       const taskRows = tasks
         .map((t) => {
+          if (t.kind==="baidu") return baiduTaskRow(t);
           let badge = `<span class="badge blue">排队中</span>`;
           let extra = "";
           let actions = "";
@@ -2892,7 +2917,7 @@
 
   function openSheetDrawer(tab = "watchlist") {
     state.returnToSheet = null;
-    state.sheetTab = state.data?.mode === "115" ? tab : "watchlist";
+    state.sheetTab = showTaskList(state.data) ? tab : "watchlist";
     openDrawerWithMode("sheet", renderSheetDrawerHtml(true), { historyDepth: 1 });
   }
 
@@ -3160,7 +3185,7 @@
     const rootVal = drive?.config?.root || "/Cue影音";
     const is115 = state.setupMode === "115";
 
-    const driveBlock = is115
+    const driveBlock = state.setupMode==="baidu" ? baiduPanel(d,true) : is115
       ? drive
         ? `
           <div class="connected-bar">
@@ -3215,10 +3240,11 @@
         <section class="step-block">
           <div class="step-kicker">第 2 步</div>
           <h2 class="step-title">片子找到后放哪里</h2>
-          <p class="step-desc">有 115 网盘走全自动入库；没有网盘就走纯复制磁力模式，界面清爽无多余提示。</p>
+          <p class="step-desc">选择新想看的自动入库网盘，手动搜片仍可使用其他已绑定网盘。</p>
           <div class="segmented" role="tablist" aria-label="保存方式">
-            <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="setup-mode" data-mode="115">115 网盘全自动</button>
-            <button type="button" role="tab" aria-selected="${!is115}" class="${!is115 ? "active" : ""}" data-action="setup-mode" data-mode="magnet">纯复制磁力</button>
+            <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="setup-mode" data-mode="115">115 网盘</button>
+            <button type="button" role="tab" aria-selected="${state.setupMode === "baidu"}" class="${state.setupMode === "baidu" ? "active" : ""}" data-action="setup-mode" data-mode="baidu">百度网盘</button>
+            <button type="button" role="tab" aria-selected="${state.setupMode === "magnet"}" class="${state.setupMode === "magnet" ? "active" : ""}" data-action="setup-mode" data-mode="magnet">纯复制磁力</button>
           </div>
           <div class="mode-panel">${driveBlock}</div>
         </section>
@@ -3347,6 +3373,7 @@
   }
 
   function closeDialog({ fromPopstate = false } = {}) {
+    stopBaiduQr();
     stopQrPoll();
     state.qr = null;
     state.folderReqSeq += 1;
@@ -3449,13 +3476,13 @@ volumes:
     const drive = d.drive;
     const is115 = state.settingsMode === "115";
     const rootVal = drive?.config?.root || "/Cue影音";
-    const sources = (d.connections || []).filter((c) => c.kind !== "p115" && c.kind !== "cd2");
+    const sources = (d.connections || []).filter((c) => ["gateway","alist","json"].includes(c.kind));
     const cd2s = (d.connections || []).filter((c) => c.kind === "cd2");
     const baselineCount = (d.watchlist || []).filter(
       (w) => w.status === "baseline" || w.status === "needs_review"
     ).length;
 
-    const modeSection = is115
+    const modeSection = state.settingsMode==="baidu" ? baiduPanel(d,false) : is115
       ? drive
         ? `
           <div class="mode-panel">
@@ -3585,8 +3612,9 @@ volumes:
             <h3 class="setting-title">2. 影片去向</h3>
           </div>
           <div class="segmented" role="tablist" aria-label="影片去向">
-            <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="settings-mode" data-mode="115">115 网盘全自动</button>
-            <button type="button" role="tab" aria-selected="${!is115}" class="${!is115 ? "active" : ""}" data-action="settings-mode" data-mode="magnet">纯复制磁力</button>
+            <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="settings-mode" data-mode="115">115 网盘</button>
+            <button type="button" role="tab" aria-selected="${state.settingsMode === "baidu"}" class="${state.settingsMode === "baidu" ? "active" : ""}" data-action="settings-mode" data-mode="baidu">百度网盘</button>
+            <button type="button" role="tab" aria-selected="${state.settingsMode === "magnet"}" class="${state.settingsMode === "magnet" ? "active" : ""}" data-action="settings-mode" data-mode="magnet">纯复制磁力</button>
           </div>
           ${modeSection}
         </section>
@@ -3689,12 +3717,12 @@ volumes:
             </div>
 
             <div class="sub-block">
-              <h4>手动提交磁力链</h4>
+              <h4>导入磁力链或百度分享</h4>
               <form id="manual-import-form" class="stack">
-                <input id="imp-title" class="input" type="text" placeholder="片名，例如 沙丘 2 2024" required />
-                <input id="imp-magnet" class="input" type="text" placeholder="magnet:?xt=urn:btih:..." required />
+                <input id="imp-title" class="input" type="text" placeholder="片名（百度分享可选）" />
+                <input id="imp-magnet" class="input" type="text" placeholder="磁力链或含提取码的百度分享文字" required />
                 <div class="btn-row">
-                  <button type="submit" class="ghost btn-sm">${d.mode === "115" && d.has_115 ? "存到 115" : "保存到本地列表"}</button>
+                  <button type="submit" class="ghost btn-sm">识别并导入</button>
                 </div>
               </form>
             </div>
@@ -3778,7 +3806,7 @@ volumes:
       state.cachedDiagText = "";
     }
     if (!silent) {
-      state.setupMode = data.has_115 ? "115" : data.mode || "magnet";
+      state.setupMode = data.mode || (data.has_115 ? "115" : "magnet");
       // 开箱第 0 秒直达满血 3D Cover Flow 海报舞台，仅当非演示模式且 URL 显式带 #setup 才进向导页
       const wantSetup = !data.demo_mode && window.location.hash === "#setup";
       state.view = wantSetup ? "setup" : "home";
@@ -3796,7 +3824,265 @@ volumes:
     }
   }
 
-  async function runSearch(query) {
+  /* ---------- 百度网盘与本站授权 ---------- */
+
+  let baiduQr = null;
+  let baiduSeq = 0;
+
+  function baiduPanel(d, setup) {
+    const c = d.baidu?.config;
+    return `<div class="stack bd-panel">
+      <div class="setting-head"><strong>资源站</strong>
+        ${d.site ? `<div class="row-actions"><button type="button" class="text-link" data-action="bd-test">检测连接</button>
+         <button type="button" class="text-link danger" data-action="bd-remove">移除</button></div>` : ""}
+      </div>
+      <div class="help">${esc(d.site_message || (d.site ? "已保存本站授权，失效后在这里更新。" : "在自己的浏览器登录资源站，填入本站 Cookie。仅在 Cue 本地加密保存。"))}</div>
+      <div class="input-row">
+        <input id="bd-site" class="input" type="password" autocomplete="off" placeholder="本站 Cookie" aria-label="本站 Cookie">
+        <button type="button" class="ghost btn-sm" data-action="bd-bind">${d.site?"更新授权":"保存授权"}</button>
+      </div>
+      <div class="setting-head"><strong>百度网盘${c ? " · "+esc(c.account) : ""}</strong>
+        <div class="row-actions"><button type="button" class="text-link" data-action="bd-qr">${c ? "重新扫码" : "扫码绑定"}</button>
+        ${c ? '<button type="button" class="text-link danger" data-action="bd-unbind">解绑</button>' : ""}</div>
+      </div>
+      <div id="bd-qr"></div>
+      ${c ? `<label class="field-label" for="bd-root">百度保存目录</label>
+      <div class="input-row"><input class="input" id="bd-root" value="${esc(c.root)}">
+        <button type="button" class="ghost btn-sm" data-action="bd-dir" data-path="/">浏览</button>
+        <button type="button" class="ghost btn-sm" data-action="bd-root">保存或新建</button></div>
+        <div id="bd-folders"></div>` : ""}
+      ${setup ? "" : d.mode==="baidu" ? '<span class="help">当前自动入库到百度。更换账号后旧任务仍归原账号。</span>' :
+        `<button type="button" class="primary btn-sm" data-action="bd-default" ${!c || !d.site ? "disabled" : ""}>设为自动入库网盘</button>`}
+      </div>`;
+  }
+
+  function stopBaiduQr() {
+    baiduSeq++;
+    if (baiduQr) api("/api/baidu/qr/cancel?id="+baiduQr,{method:"POST"}).catch(()=>{});
+    baiduQr=null;
+    $("#bd-qr")?.replaceChildren();
+  }
+
+  async function refreshBaidu() {
+    await loadState({silent:true});
+    if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({preserveDrafts:true});
+    else if (state.view==="setup") renderSetupView({animate:false,preserveDrafts:true});
+    refreshLiveSurfaces();
+  }
+
+  async function startBaiduQr() {
+    stopBaiduQr();
+    const seq = baiduSeq;
+    const slot = $("#bd-qr");
+    slot.textContent = "正在获取二维码…";
+    try {
+      const info = await api("/api/baidu/qr/start",{method:"POST"});
+      if(seq!==baiduSeq || !slot.isConnected) {
+        await api("/api/baidu/qr/cancel?id="+info.id,{method:"POST"});
+        return;
+      }
+      baiduQr = info.id;
+      slot.innerHTML = `<img alt="请使用百度网盘 App 扫码" src="${esc(info.image_url)}">
+        <span class="help">使用百度网盘 App 扫码并确认</span>
+        <button type="button" class="text-link" data-action="bd-stop">取消</button>`;
+      while(seq===baiduSeq && slot.isConnected) {
+        const result = await api("/api/baidu/qr/poll?id="+info.id,{method:"POST"});
+        if(seq!==baiduSeq || !slot.isConnected) return;
+        if(result.state==="confirmed") {
+          baiduQr=null;
+          await refreshBaidu();
+          showToast("百度网盘已绑定");
+          return;
+        }
+        if(result.state==="scanned") $(".help",slot).textContent="已扫码，请在手机上确认";
+        await new Promise(resolve=>setTimeout(resolve,1400));
+      }
+    } catch(err) {
+      if(seq===baiduSeq && slot.isConnected) slot.textContent=sanitizeUserErrorMessage(err,"扫码失败，请重试");
+    }
+  }
+
+  async function baiduAction(btn,action) {
+    const post = (path,body)=>api(path,{method:"POST",body});
+    if(action==="bd-qr") return startBaiduQr();
+    if(action==="bd-stop") return stopBaiduQr();
+    if(action==="bd-filter") {
+      state.sourceTab=btn.dataset.tab;
+      drawerContent.innerHTML=renderSearchDrawerHtml();
+      return;
+    }
+    if(action==="bd-page") return searchSite(Number(btn.dataset.page));
+    if(action==="bd-alias") return runSearch(btn.dataset.title);
+    if(action==="bd-expand") return expandWork(btn.dataset.ref);
+    if(action==="bd-detail") {
+      const data=await api("/api/site/works/"+btn.dataset.ref+"/details");
+      if(btn.isConnected) btn.replaceWith(document.createTextNode([data.subject_id && "豆瓣 "+data.subject_id,data.summary].filter(Boolean).join(" · ") || "暂无更多资料"));
+      return;
+    }
+    if(action==="bd-save") {
+      if(!state.data.baidu) {
+        openSettingsDialog();
+        state.settingsMode="baidu";
+        renderSettingsDialog({preserveDrafts:true});
+        return;
+      }
+      const task=await post("/api/tasks",{resource_id:btn.dataset.rid,downloader_id:"baidu"});
+      state.taskByRid.set(btn.dataset.rid,task.id);
+      showToast(task.message);
+      await loadState({silent:true});
+      refreshLiveSurfaces();
+      return;
+    }
+    if(action==="bd-copy") {
+      const {text}=await post("/api/site/shares/"+btn.dataset.rid+"/copy");
+      copySyncNow(text,"百度分享与提取码已复制",btn);
+      return;
+    }
+    if(action==="bd-check") {
+      await post("/api/tasks/"+btn.dataset.tid+"/recheck");
+      await loadState({silent:true});
+      showToast("已安排核对原目录");
+      return;
+    }
+    if(action==="bd-dir") {
+      const path=btn.dataset.path;
+      const result=await api("/api/baidu/folders?path="+encodeURIComponent(path));
+      const slot=$("#bd-folders");
+      if(!slot || !btn.isConnected) return;
+      $("#bd-root").value=path;
+      const parent=path.slice(0,path.lastIndexOf("/"))||"/";
+      slot.innerHTML=`<div class="bd-dirs">${path!=="/"?`<button type="button" class="text-link" data-action="bd-dir" data-path="${esc(parent)}">‹ 上一级</button>`:""}
+        ${result.items.map(i=>`<button type="button" class="text-link" data-action="bd-dir" data-path="${esc(i.path)}">${esc(i.name)} ›</button>`).join("")||'<span class="help">没有子目录</span>'}</div>`;
+      return;
+    }
+    if(action==="bd-bind") {
+      const field=$("#bd-site");
+      await post("/api/site",{cookie:field.value.trim()});
+      field.value="";
+      showToast("已加密保存资源站授权");
+    } else if(action==="bd-test") {
+      await post("/api/site/test");
+      showToast("资源站连接正常");
+    } else if(action==="bd-root") {
+      const root=$("#bd-root").value.trim();
+      if(!root.startsWith("/")) throw new Error("请填写以 / 开头的目录");
+      await post("/api/baidu/folders",{root,create:true});
+      showToast("已保存百度目录");
+    } else if(action==="bd-default") {
+      await post("/api/cue/mode",{mode:"baidu"});
+      showToast("新增想看将自动存到百度网盘");
+    } else if(action==="bd-unbind" || action==="bd-remove") {
+      if(!window.confirm(action==="bd-unbind"?"解绑百度账号并暂停相关任务？网盘文件会保留。":"移除本站授权并暂停检索？")) return;
+      stopBaiduQr();
+      await api(action==="bd-unbind"?"/api/baidu":"/api/site",{method:"DELETE"});
+    }
+    await refreshBaidu();
+  }
+
+  function baiduTaskRow(t) {
+    const button=(act,label)=>`<button type="button" class="text-link" data-action="${act}" data-tid="${esc(t.id)}">${label}</button>`;
+    const buttons=[];
+    if(["unknown","saved","verified"].includes(t.phase)) buttons.push(button("bd-check","重新核对"));
+    if(t.status==="paused") buttons.push(button("task-retry","继续"));
+    if(["queued","paused"].includes(t.status)) buttons.push(button("task-cancel","取消"));
+    if(["failed","completed"].includes(t.status)) buttons.push(button("task-delete","移除记录"));
+    return `<li class="row-item"><div class="row-main">
+        <div class="row-title">${esc(t.title)} <span class="badge ${t.status==="completed"?"ok":"blue"}">百度</span></div>
+        <div class="row-sub">${esc(t.message)}</div>
+        <div class="row-sub">${esc(t.version)} · ${esc(t.folder)}</div>
+        </div><div class="row-actions">${buttons.join("")}</div></li>`;
+  }
+
+  function redrawSite() {
+    if(state.drawerMode==="search") updateDrawerHtmlPreservingScroll(renderSearchDrawerHtml(false));
+  }
+
+  async function searchSite(page, target=null) {
+    const pane=state.sitePane={loading:true};
+    redrawSite();
+    const params=new URLSearchParams({q:target?.title||state.query,page});
+    if(target?.subject_id) {
+      params.set("subject_id",target.subject_id);
+      if(target.year) params.set("year",target.year);
+    }
+    try {
+      const data=await api("/api/site/works?"+params);
+      if(pane!==state.sitePane || state.drawerMode!=="search") return;
+      Object.assign(pane,data,{loading:false});
+      if(target?.subject_id && data.items.length===1) await expandWork(data.items[0].ref);
+    } catch(err) {
+      pane.error=sanitizeUserErrorMessage(err,"本站检索失败");
+    } finally {
+      pane.loading=false;
+      if(pane===state.sitePane) redrawSite();
+    }
+  }
+
+  async function expandWork(ref) {
+    const pane=state.sitePane;
+    if(pane.open===ref) {
+      pane.open=null;
+      redrawSite();
+      return;
+    }
+    pane.open=ref;
+    pane.result=null;
+    redrawSite();
+    try {
+      const data=await api("/api/site/works/"+ref+"/shares");
+      if(pane.open===ref) pane.result=data;
+    } catch(err) {
+      if(pane.open===ref) pane.result={error:sanitizeUserErrorMessage(err,"获取分享失败")};
+    } finally {
+      if(pane===state.sitePane) redrawSite();
+    }
+  }
+
+  function shareRows(pane) {
+    const res=pane.result;
+    if(!res || res.error) return `<p class="help">${esc(res?.error||"正在获取百度分享…")}</p>`;
+    const visible=res.items.filter(r=>state.filterRes==="all" || (state.filterRes==="2160"?r.resolution>=2160:r.resolution===1080));
+    const rows=visible.map(r=>{
+      const sent=state.taskByRid.get(r.id);
+      const label=r.grade===null?"请核对版本":r.grade===0?"部分集数":r.grade>=2?"标注全集":"";
+      return `<li class="row-item">
+        <div class="row-main"><div class="row-title">${esc(r.name)}</div>
+        <div class="row-sub">${esc([formatRes(r.resolution),label].filter(Boolean).join(" · "))}</div></div>
+        <div class="row-actions">
+        <button class="primary btn-sm" type="button" data-action="bd-save" data-rid="${esc(r.id)}" ${sent?"disabled":""}>${sent?"已提交":state.data.baidu?"转存到百度":"绑定百度"}</button>
+        <button class="text-link" type="button" data-action="bd-copy" data-rid="${esc(r.id)}">复制</button></div></li>`;
+    }).join("");
+    return `<ul class="row-list">${rows||'<li class="empty-row">没有符合条件的百度分享</li>'}</ul>${res.skipped?`<p class="help">已跳过 ${res.skipped} 条提取码缺失或冲突的分享</p>`:""}`;
+  }
+
+  function siteRows() {
+    const pane=state.sitePane;
+    if(!pane) return "";
+    const tabs=[["all","全部"],["baidu","百度网盘"],["magnet","磁力"]].map(([v,l])=>
+      `<button type="button" class="${v===state.sourceTab?"active":""}" data-action="bd-filter" data-tab="${v}">${l}</button>`).join("");
+    let html=`<div class="segmented compact bd-tabs" aria-label="片源筛选">${tabs}</div>`;
+    if(state.sourceTab==="magnet") return html;
+    const pageBtn=(n,label)=>`<button type="button" class="text-link" data-action="bd-page" data-page="${n}">${label}</button>`;
+    html+=`<div class="setting-head"><strong>百度网盘</strong>
+      ${pane.pages>1?`<div class="row-actions">${pane.page>1?pageBtn(pane.page-1,"上一页"):""}
+       <span class="help">${pane.page} / ${pane.pages}</span>${pane.page<pane.pages?pageBtn(pane.page+1,"下一页"):""}</div>`:""}</div>`;
+    if(pane.loading || pane.error) return html+`<p class="help">${esc(pane.error||"正在查询本站作品…")}</p>`;
+    if(pane.alternate) html+=`<button type="button" class="text-link" data-action="bd-alias" data-title="${esc(pane.alternate)}">用「${esc(pane.alternate)}」重搜</button>`;
+    const works=(pane.items||[]).map(w=>{
+      const selected=pane.open===w.ref;
+      const meta=[w.year,w.type,w.season&&"第 "+w.season+" 季",w.episodes&&w.episodes+" 集"].filter(Boolean);
+      return `<li class="bd-work">
+        <button type="button" data-action="bd-expand" data-ref="${esc(w.ref)}" aria-expanded="${selected}">
+          <span><span class="row-title">${esc(w.title)}</span><span class="row-sub">${esc(meta.join(" · "))}</span></span>
+          <span class="text-link">${selected?"收起":"查看版本 ›"}</span>
+        </button>${selected?`<div class="bd-versions"><div class="help">${esc([w.info,w.daoyan,w.zhuyan].filter(Boolean).join(" · "))}
+          <button type="button" class="text-link" data-action="bd-detail" data-ref="${esc(w.ref)}">更多资料</button></div>${shareRows(pane)}</div>`:""}
+        </li>`;
+    }).join("");
+    return html+`<ul class="row-list bd-works">${works||'<li class="empty-row">未找到本站作品，可换用完整片名搜索</li>'}</ul>`;
+  }
+
+  async function runSearch(query, target=null) {
     const q = (query || "").trim();
     if (!q) return;
     if (searchInput && document.activeElement === searchInput) {
@@ -3810,8 +4096,12 @@ volumes:
     const seq = ++state.searchSeq;
     state.query = q;
     state.searching = true;
+    state.searchResults = null;
+    state.sourceTab = "all";
+    state.sitePane = state.data?.site ? {loading:true} : null;
     state.filterRes = "all";
     openSearchDrawer(false);
+    if(state.sitePane) searchSite(1,target);
 
     try {
       const res = await api(`/api/search?q=${encodeURIComponent(q)}`, { signal: controller.signal });
@@ -4006,7 +4296,13 @@ volumes:
         return;
       }
     }
-    if (state.setupMode === "115") {
+    if (state.setupMode === "baidu") {
+      if(!state.data?.baidu || !state.data?.site) {
+        if(finishBtn) finishBtn.textContent=origText;
+        return showToast("请先保存本站授权并扫码绑定百度");
+      }
+      await api("/api/cue/mode",{method:"POST",body:{mode:"baidu",setup_done:true}});
+    } else if (state.setupMode === "115") {
       if (!state.data?.has_115) {
         showToast("请先点上方“扫码绑定 115”，或切到“纯复制磁力”模式");
         if (finishBtn) finishBtn.textContent = origText;
@@ -4049,7 +4345,11 @@ volumes:
     const action = btn.dataset.action;
 
     try {
-      if (action === "cue-center") {
+      if(action.startsWith("bd-")) {
+        btn.disabled=true;
+        try { await baiduAction(btn, action); }
+        finally { if(btn.isConnected) btn.disabled=false; }
+      } else if (action === "cue-center") {
         cueCenterFilm();
       } else if (action === "switch-deck") {
         const nextDeck = btn.dataset.deck;
@@ -4184,6 +4484,7 @@ volumes:
           }
         }
       } else if (action === "setup-mode") {
+        stopBaiduQr();
         stopQrPoll();
         state.qr = null;
         state.folderReqSeq += 1;
@@ -4278,6 +4579,7 @@ volumes:
           state.qr = null;
           state.folderReqSeq += 1;
           state.folderBrowser = null;
+          stopBaiduQr();
           state.settingsMode = btn.dataset.mode;
           if (state.settingsMode === "115" && state.data?.has_115 && state.data?.mode !== "115") {
             await api("/api/cue/mode", { method: "POST", body: { mode: "115", setup_done: true } });
@@ -4349,7 +4651,7 @@ volumes:
         setTimeout(() => {
           contentEl.classList.remove("view-fading");
           state.view = "setup";
-          state.setupMode = state.data?.has_115 ? "115" : state.data?.mode || "115";
+          state.setupMode = state.data?.mode || "115";
           renderSetupView({ animate: true });
         }, 200);
       } else if (action === "copy-lan-url") {
@@ -4572,7 +4874,7 @@ volumes:
           state.searchFilledFromCard = true;
           syncSearchInputDecor();
         }
-        await runSearch(title);
+        await runSearch(title, state.data?.watchlist?.find(w=>w.id===btn.dataset.wid));
       } else if (action === "sync-douban") {
         btn.disabled = true;
         const orig = btn.textContent;
@@ -4736,7 +5038,7 @@ volumes:
     if (!row) return;
     const btn = row.querySelector?.("[data-rid]");
     const rid = btn?.dataset?.rid;
-    if (rid && !getCachedMagnetSync(rid)) {
+    if (rid && !rid.startsWith("bd-") && !getCachedMagnetSync(rid)) {
       resolveResourceMagnet(rid).catch(() => {});
     }
   };
@@ -4831,6 +5133,19 @@ volumes:
       const magnet = $("#imp-magnet").value.trim();
       if (submitBtn) submitBtn.disabled = true;
       try {
+        if(/pan\.baidu\.com\//i.test(magnet)) {
+          if(!state.data.baidu) return showToast("请先扫码绑定百度网盘");
+          const item=await api("/api/import",{method:"POST",body:{title:title||"百度分享",share:magnet}});
+          const c=state.data.baidu.config;
+          if(!window.confirm(`将「${item.title}」整份转存到百度网盘 ${c.account} 的 ${c.root}？`)) return;
+          const task=await api("/api/tasks",{method:"POST",body:{resource_id:item.id,downloader_id:"baidu"}});
+          showToast(task.message);
+          form.reset();
+          await loadState({silent:true});
+          refreshLiveSurfaces();
+          return;
+        }
+        if(!title) return showToast("请填写片名");
         const item = await api("/api/import", { method: "POST", body: { title, magnet } });
         if (state.data?.mode === "115" && state.data?.has_115) {
           await api("/api/tasks", { method: "POST", body: { resource_id: item.id } });
@@ -5025,7 +5340,7 @@ volumes:
       if (state.drawerMode) closeDrawer();
       state.view = nextView;
       if (nextView === "setup") {
-        state.setupMode = d.has_115 ? "115" : d.mode || "magnet";
+        state.setupMode = d.mode || (d.has_115 ? "115" : "magnet");
         renderSetupView({ animate: true });
       } else {
         renderHomeView({ animate: true, choreo: "intro" });

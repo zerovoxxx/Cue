@@ -22,6 +22,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.requests import ClientDisconnect
 
 from . import __version__
+from .baidu import Baidu
+from .baidu_api import register_baidu
 from .cd2 import CD2
 from .connectors import (
     _split_bilingual_segment,
@@ -50,7 +52,7 @@ from .core import (
     parse_host_header,
     torrent_magnet,
 )
-from .engine import DEFAULT_PUBLIC_GATEWAY, DRIVE_KINDS, Engine
+from .engine import DEFAULT_PUBLIC_GATEWAY, DRIVE_KINDS, MAGNET_SOURCES, Engine
 from .p115 import P115Direct, qr_image, qr_poll, qr_start
 
 
@@ -406,7 +408,7 @@ class Connection(Model):
 
 
 class CueModeBody(Model):
-    mode: Literal["115", "magnet"]
+    mode: Literal["115", "magnet", "baidu"]
     setup_done: bool = True
 
 
@@ -442,6 +444,7 @@ class ShortcutBody(BaseModel):
 class Import(Model):
     title: str = Field(min_length=1, max_length=200)
     magnet: str = Field(default="", max_length=16384)
+    share: str = Field(default="", max_length=10000)
     torrent: str = Field(default="", max_length=12 * 1024 * 1024)
     year: int | None = Field(default=None, ge=1880, le=2200)
 
@@ -501,7 +504,7 @@ def create_app(
     )
     # Optional zero-config bootstrap from environment variables for Docker / fnOS deployments.
     env_src_url = (os.environ.get("CUE_SOURCE_URL") or "").strip()
-    if not is_demo and env_src_url and not [c for c in store.connections() if c["kind"] not in DRIVE_KINDS]:
+    if not is_demo and env_src_url and not [c for c in store.connections() if c["kind"] in MAGNET_SOURCES]:
         env_kind = (os.environ.get("CUE_SOURCE_KIND") or "gateway").strip().lower()
         if env_kind in ("gateway", "alist", "json"):
             cfg = {"url": env_src_url}
@@ -553,6 +556,7 @@ def create_app(
         title="Cue", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
     )
     app.state.store, app.state.engine = store, engine
+    register_baidu(app, engine, _guard_demo)
     auth_guard_lock = threading.Lock()
     auth_failures: dict[str, dict[str, float | int]] = {}
     app.state.auth_failures = auth_failures
@@ -978,6 +982,8 @@ def create_app(
     @app.post("/api/import")
     def import_resource(body: Import):
         _guard_demo()
+        if body.share:
+            return engine.baidu.preview_import(body.share,body.title)
         if body.torrent:
             try:
                 magnet = torrent_magnet(base64.b64decode(body.torrent, validate=True))
@@ -1030,13 +1036,17 @@ def create_app(
         return {"ok": True}
 
     @app.post("/api/tasks/{tid}/{action}")
-    def task_action(tid: str, action: Literal["cancel", "retry"], body: RetryOptions | None = None):
+    def task_action(tid: str, action: Literal["cancel", "retry", "recheck"], body: RetryOptions | None = None):
         _guard_demo()
         woke = False
         with engine.lock:
             task = store.task(tid)
             if not task:
                 raise ValueError("任务不存在")
+            if task.get("kind") == "baidu":
+                updated = engine.baidu.action(tid,action)
+                engine.wake()
+                return updated
             if action == "retry" and task["status"] in ("failed", "cancelled"):
                 store.update_task(tid, status="queued", progress=0, message="已安排重新提交")
                 woke = True
@@ -1063,13 +1073,14 @@ def create_app(
     def browse_library(connection_id: str, path: str = ""):
         _guard_demo()
         c = store.connection(connection_id, private=True)
-        if not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
-            raise ValueError("请先连接 115 网盘")
+        if not c or c["kind"] not in (*DRIVE_KINDS, "baidu") or not c["enabled"]:
+            raise ValueError("请先连接目标网盘")
         root = posixpath.normpath(c["config"].get("root", "/"))
         requested = posixpath.normpath(path or root)
         if requested != root and not requested.startswith(root.rstrip("/") + "/"):
             raise ValueError("只能浏览已配置的片库目录")
-        adapter = P115Direct(c["config"]) if c["kind"] == "p115" else CD2(c["config"])
+        adapter = (Baidu(c["config"],engine.baidu.transport) if c["kind"] == "baidu" else
+                   P115Direct(c["config"]) if c["kind"] == "p115" else CD2(c["config"]))
         try:
             items = adapter.ls(requested)
             items = sorted(items, key=lambda f: (not f["is_dir"], f["name"].casefold()))
@@ -1080,7 +1091,7 @@ def create_app(
                 "items": items,
             }
         except Exception:
-            raise ValueError("片库暂时无法读取，请检查 115 连接") from None
+            raise ValueError("片库暂时无法读取，请检查网盘连接") from None
         finally:
             adapter.close()
 
@@ -1338,7 +1349,9 @@ def create_app(
                 "worker": {"enabled": False, "last_tick": 0, "message": ""},
             }
         conns = store.connections()
-        sources = [c for c in conns if c["kind"] not in DRIVE_KINDS and c["enabled"]]
+        sources = [c for c in conns if c["kind"] in MAGNET_SOURCES and c["enabled"]]
+        baidu = next((c for c in conns if c["kind"] == "baidu" and c["enabled"]),None)
+        site = next((c for c in conns if c["kind"] == "resource_site" and c["enabled"]),None)
         drive = _active_drive(conns)
         subs = store.subscriptions()
         mode = store.get_setting("mode", "")
@@ -1361,6 +1374,9 @@ def create_app(
             "mode": mode or ("115" if drive else "magnet"),
             "setup_done": setup_done,
             "has_115": bool(drive),
+            "baidu": baidu,
+            "site": site,
+            "site_message": store.get_setting("site_paused",""),
             "has_source": has_source,
             "drive": drive,
             "sources": sources,
@@ -1419,6 +1435,11 @@ def create_app(
         _guard_demo()
         promote_drive_id = ""
         with engine.lock:
+            if body.mode == "baidu":
+                engine.baidu.config()
+            if body.mode != store.get_setting("mode"):
+                with store.write_db() as db:
+                    db.execute("UPDATE watchlist SET last_search=0,next_search_at=0,search_message='' WHERE status='waiting'")
             store.set_setting("mode", body.mode)
             if body.setup_done:
                 store.set_setting("setup_done", "1")
@@ -1429,9 +1450,14 @@ def create_app(
                     sub["auto_download"] = True
                     sub["downloader_id"] = drive["id"]
                     promote_drive_id = drive["id"]
+                elif body.mode == "baidu":
+                    sub.update(auto_download=True,downloader_id="baidu")
                 elif body.mode == "magnet":
                     sub["auto_download"] = False
+                    sub["downloader_id"] = ""
                 store.save_subscription(sub)
+        if body.mode == "baidu":
+            engine.wake()
         if promote_drive_id:
             engine.promote_ready_magnets_to_drive(promote_drive_id)
             engine.trigger_search_async()
@@ -1444,7 +1470,9 @@ def create_app(
         with engine.lock:
             drive = _active_drive()
             mode = store.get_setting("mode", "") or ("115" if drive else "magnet")
-            auto_dl = bool(drive) and mode == "115"
+            if mode == "baidu":
+                drive = store.connection("baidu")
+            auto_dl = bool(drive) and mode in ("115","baidu")
             subs = store.subscriptions()
             if subs and subs[0]["user_id"] == uid:
                 sub = store.save_subscription(
@@ -1493,7 +1521,7 @@ def create_app(
         _guard_demo()
         with engine.lock:
             store.unbind_p115()
-            if not _active_drive():
+            if not _active_drive() and store.get_setting("mode") != "baidu":
                 store.set_setting("mode", "magnet")
         return cue_state(request)
 
@@ -1535,6 +1563,8 @@ def create_app(
                     "enabled": True,
                 }
             )
+            if store.get_setting("mode") == "baidu":
+                return {"state": "confirmed", "account": res["account"], "connection": conn}
             store.set_setting("mode", "115")
             store.set_setting("setup_done", "1")
             subs = store.subscriptions()
@@ -1664,6 +1694,20 @@ def create_app(
             return _err_out("未在当前画面识别到电影或剧集名称，请切到有片名的画面重试")
 
         def _execute_shortcut():
+            if not is_demo and auto_enq and store.get_setting("mode") == "baidu":
+                try:
+                    task = engine.baidu.auto({"title": cands[0]}, shortcut=True)
+                except ValueError as exc:
+                    return _err_out(str(exc) if is_safe_user_error(exc) else "请在 Cue 手动选择作品")
+                if not task:
+                    return _err_out("未找到唯一可用的百度资源，请在 Cue 手动选择")
+                engine.wake()
+                msg = f"《{task['title']}》 · {task['message']}"
+                return (
+                    Response(msg, media_type="text/plain; charset=utf-8")
+                    if as_text
+                    else {"ok": True, "action": "baidu", "task_id": task["id"], "message": msg}
+                )
             chosen = None
             matched_query = ""
             last_err = ""
